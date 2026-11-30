@@ -1,0 +1,25 @@
+# Secrets
+.env
+.env.local
+.env*.local
+
+# Node
+node_modules/
+.next/
+next-env.d.ts
+
+# Drupal (vendor + core + contrib are Composer-managed)
+drupal/vendor/
+drupal/web/core/
+drupal/web/modules/contrib/
+drupal/web/themes/contrib/
+drupal/web/profiles/contrib/
+drupal/web/sites/default/files/
+drupal/web/sites/default/settings.local.php
+
+# DDEV
+drupal/.ddev/.*
+!drupal/.ddev/config.yaml
+
+# Logs
+*.log

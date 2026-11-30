@@ -1,0 +1,119 @@
+<?php
+
+/**
+ * @file
+ * Notifies the Next.js frontend when a published article changes.
+ *
+ * WHY THE WEBHOOK IS NOT SENT DIRECTLY FROM THE HOOK
+ * ---------------------------------------------------
+ * hook_ENTITY_TYPE_insert() / hook_ENTITY_TYPE_update() do NOT run after the
+ * database transaction for this save has committed — they run *inside* it.
+ *
+ * This isn't a guess: \Drupal\Core\Entity\Sql\SqlContentEntityStorage::save()
+ * (web/core/lib/Drupal/Core/Entity/Sql/SqlContentEntityStorage.php) reads:
+ *
+ *   $transaction = $this->database->startTransaction();
+ *   $return = parent::save($entity);     // <- invokes our update/insert hook
+ *   $transaction->commitOrRelease();     // <- commits AFTER the hook already ran
+ *
+ * (parent::save() is Drupal\Core\Entity\EntityStorageBase::save(), which calls
+ * doSave() then doPostSave(), which calls invokeHook('update'/'insert', ...).)
+ *
+ * If we called the Next.js webhook directly from the hook, Next.js could
+ * revalidate and immediately re-fetch from Drupal's JSON:API *before* this
+ * save's own transaction is visible — a real race, not a theoretical one, and
+ * exactly the kind of bug this whole project is about demonstrating how to
+ * avoid.
+ *
+ * The fix used here is `drupal_register_shutdown_function()` — a core API
+ * (web/core/includes/bootstrap.inc), a documented wrapper around PHP's
+ * register_shutdown_function(). Shutdown functions run after the entire
+ * request — including this save, its transaction commit, and the HTTP
+ * response to the editor — has finished. By the time our callback runs, the
+ * transaction is certain to be committed.
+ *
+ * This also means the editor's save button returns immediately; the webhook
+ * is not on the critical path of the save request.
+ */
+
+declare(strict_types=1);
+
+use Drupal\node\NodeInterface;
+
+/**
+ * Implements hook_ENTITY_TYPE_insert() for node.
+ */
+function cache_lab_node_insert(NodeInterface $node): void {
+  _cache_lab_handle_node_save($node, 'insert');
+}
+
+/**
+ * Implements hook_ENTITY_TYPE_update() for node.
+ */
+function cache_lab_node_update(NodeInterface $node): void {
+  _cache_lab_handle_node_save($node, 'update');
+}
+
+/**
+ * Builds a plain-value event from a just-saved article and defers its
+ * delivery to PHP shutdown (see the file-level docblock for why).
+ *
+ * Deliberately narrow: only the "article" bundle is sent, since that is the
+ * only content type Next.js caches in this demo. Every other bundle (and
+ * every other entity type) is silently ignored — "send only relevant
+ * content events."
+ *
+ * Translations: $node here is the SAME object ->save() was called on. When a
+ * translation is edited (e.g. $node->getTranslation('es')->save()), that
+ * object's active language is 'es', so $node->language()->getId() correctly
+ * reports the language that was actually changed — not the node's default
+ * language. Verified empirically against this installation (see README):
+ * editing the Spanish translation logs langcode=es here, editing English
+ * logs langcode=en, for the very same node ID. A brand-new translation being
+ * added also flows through this same update hook (in addition to the more
+ * granular hook_ENTITY_TYPE_translation_insert, which this module does not
+ * need), so one hook implementation correctly covers both cases.
+ */
+function _cache_lab_handle_node_save(NodeInterface $node, string $op): void {
+  if ($node->bundle() !== 'article') {
+    return;
+  }
+
+  $event = _cache_lab_build_event($node, $op);
+
+  /** @var \Drupal\cache_lab\WebhookDispatcher $dispatcher */
+  $dispatcher = \Drupal::service('cache_lab.webhook_dispatcher');
+  drupal_register_shutdown_function([$dispatcher, 'dispatch'], $event);
+}
+
+/**
+ * Builds the plain-value event array sent to Next.js for one node/language.
+ *
+ * Shared by the live save hooks above (op: insert/update, dispatched at
+ * shutdown) and by the `cache-lab:reconcile` Drush command (op: reconcile,
+ * dispatched immediately — see src/Drush/Commands/CacheLabCommands.php) so both
+ * code paths build the exact same shape from the exact same logic. $node
+ * must be the translation-specific object (e.g. $node->getTranslation('es')
+ * for the Spanish version) so that language-sensitive fields like `status`
+ * — translatable on this install, verified via `status`'s field definition
+ * — are read correctly per language, not just from the default translation.
+ */
+function _cache_lab_build_event(NodeInterface $node, string $op): array {
+  return [
+    // A fresh correlation ID per dispatch attempt — generated here, not
+    // persisted anywhere (no database or delivery ledger was added for
+    // this). It travels inside the signed payload, so Next.js logs the
+    // exact same value: grep both sides' logs for one event_id to see the
+    // whole round trip for that one invalidation attempt. See Phase 6 in
+    // the README.
+    'event_id' => \Drupal::service('uuid')->generate(),
+    'entity_type' => 'node',
+    'bundle' => $node->bundle(),
+    'nid' => (int) $node->id(),
+    'vid' => (int) $node->getRevisionId(),
+    'langcode' => $node->language()->getId(),
+    'status' => (bool) $node->isPublished(),
+    'changed' => date('c', $node->getChangedTime()),
+    'op' => $op,
+  ];
+}

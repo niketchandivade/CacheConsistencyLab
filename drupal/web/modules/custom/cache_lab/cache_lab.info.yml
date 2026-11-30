@@ -1,0 +1,5 @@
+name: Cache Consistency Lab
+type: module
+description: 'Notifies the Next.js frontend when a published article changes, so its cache can be invalidated.'
+package: Custom
+core_version_requirement: ^11

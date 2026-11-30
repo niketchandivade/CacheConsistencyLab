@@ -1,0 +1,11 @@
+services:
+  logger.channel.cache_lab:
+    parent: logger.channel_base
+    arguments: ['cache_lab']
+  cache_lab.webhook_dispatcher:
+    class: Drupal\cache_lab\WebhookDispatcher
+    arguments:
+      - '@http_client'
+      - '@logger.channel.cache_lab'
+      - '@datetime.time'
+      - '@state'
