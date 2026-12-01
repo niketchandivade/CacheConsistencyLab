@@ -7,6 +7,189 @@ Next.js site, and how targeted cache invalidation fixes it.
 a small Node script that measures and reports real publish/unpublish/recovery latencies — no
 dashboard, no new infrastructure). See [Known limitations](#known-limitations-of-phase-6).
 
+> **Branch `feature/eca-webhook-migration`:** the Drupal side of the webhook now runs on the
+> contributed [ECA](https://www.drupal.org/project/eca) module instead of the custom
+> `cache_lab` module. See [ECA webhook migration](#eca-webhook-migration). Phases 3–6 below
+> describe the original custom-module implementation (still intact on `master`); the
+> behaviour, payload, signature, demo commands and Next.js code are unchanged, except that
+> `drush cache-lab:reconcile [nid]` is now `drush scr scripts/reconcile.php -- [nid]` and the
+> Drupal log lines use a different structured suffix (see
+> [Logging format changes](#logging-format-changes)). Step-by-step instructions below use
+> the new command; the recorded results of past runs keep the command that was actually run.
+
+## ECA webhook migration
+
+### What replaced what
+
+| Responsibility | Before (`cache_lab` custom module, 525 lines incl. docblocks) | Now |
+|---|---|---|
+| Detect article insert/update (per translation) | `hook_node_insert/update` | ECA model events `content_entity:insert/update` (`node article`) |
+| Send only **after** the DB transaction commits | `drupal_register_shutdown_function()` | ECA transactional outbox (key-value collection `cache_lab`) + ECA `kernel:terminate` event |
+| Build the JSON payload | `_cache_lab_build_event()` | ECA tokens (same fields, same types, same `changed` format) |
+| HMAC-SHA256 over `"<timestamp>.<body>"` | `WebhookDispatcher` | **`cache_lab_eca`** — one ECA action plugin, 112 lines incl. docblocks (~67 without) (see trade-offs) |
+| POST with headers, 3s timeout | Guzzle in `WebhookDispatcher` | ECA "HTTP: send request" (`eca_http_request`) |
+| Lost-webhook simulation (`cache_lab.simulate_drop_nid`) | State check in `WebhookDispatcher` | ECA reads the **same** core State key — commands unchanged |
+| Reconciliation | `drush cache-lab:reconcile [nid]` | `drush scr scripts/reconcile.php -- [nid]` → ECA custom event, `op: "reconcile"` |
+| Logging (`watchdog --type=cache_lab`) | `cache_lab` logger channel, JSON suffix | ECA "Write log message" to the same `cache_lab` channel, `key=value` suffix ending `sender=eca` — see [Logging format changes](#logging-format-changes) |
+
+Files: the model is `drupal/config/eca/eca.eca.cache_lab_revalidate.yml` (Drupal config is
+not otherwise tracked in this repo); the signing plugin is
+`drupal/web/modules/custom/cache_lab_eca/`; the URL override is in
+`drupal/web/sites/default/settings.php`. **No Next.js file changed.**
+
+### Setup (fresh clone)
+
+```bash
+cd drupal
+ddev composer install
+ddev drush en eca eca_base eca_content eca_misc eca_log cache_lab_eca -y
+ddev drush config:import --partial --source=/var/www/html/config/eca -y
+```
+
+After editing the model YAML, re-run the `config:import` line. Models run without any modeller
+UI installed; to edit visually, add a modeller (e.g. `drupal/modeler` or `drupal/bpmn_io`).
+
+### Switching an existing site from `master`
+
+A site set up on `master` has the old `cache_lab` module **enabled in its database**, and this
+branch deletes that module's files. Uninstall it **while still on `master`** (its files must
+exist to uninstall cleanly), then switch and set up ECA:
+
+```bash
+cd drupal
+ddev drush pmu cache_lab -y        # on master
+git checkout feature/eca-webhook-migration
+ddev composer install
+ddev drush en eca eca_base eca_content eca_misc eca_log cache_lab_eca -y
+ddev drush config:import --partial --source=/var/www/html/config/eca -y
+```
+
+Skipping the uninstall leaves Drupal referencing a module that no longer exists; if that has
+already happened, check out `master` again, run the `pmu` line, and switch back. Never run
+both senders at once (e.g. `cache_lab` still enabled while the ECA model is imported): every
+save would then send two webhooks.
+
+### How after-commit delivery works in ECA (and why it's not the obvious model)
+
+ECA's content-entity events run **inside** the save transaction (they are dispatched from
+`hook_entity_insert/update`). A naive "on update → send HTTP request" model was built and
+measured first: the webhook arrived while Drupal, queried from another connection, still
+showed the **previous** revision (`payload vid 126`, visible `vid 125`) — the exact race the
+original module's shutdown function existed to prevent. Next.js would have re-cached stale
+content indefinitely.
+
+The model therefore splits the work:
+
+1. **insert/update (inside the transaction):** append the saved translation to a pending list
+   in Drupal's key-value store. It commits — or rolls back — atomically with the node.
+2. **`kernel:terminate` (after the response, after the commit):** read and clear the list,
+   then fire one ECA custom event per translation, which builds, signs and sends the webhook.
+
+A key-value store is needed because ECA deliberately scopes token data to each top-level
+event — tokens set during the update event are gone by the terminate event. `kernel.terminate`
+fires both for browser saves (after the response is flushed — measured: editor got the
+redirect, webhook arrived 20ms later) and for `drush scr` (Drush calls `kernel->terminate()`),
+so every demo path is covered. Verified by having a test receiver query Drupal's JSON:API the
+moment each webhook arrived: for every published-state save, Drupal was already serving the
+payload's `vid`; for every unpublish, anonymous JSON:API already hid the node (before the
+commit it would still have served the previous, published revision).
+
+### Unavoidable trade-offs (documented, not hidden)
+
+- **One small custom plugin remains.** ECA core has no HMAC action and the Tamper "Hash"
+  plugin is md5-only. Rather than weaken Next.js authentication to a static shared-secret
+  header (no body integrity, no replay protection), `cache_lab_eca` adds a single generic
+  "HMAC-SHA256: sign" ECA action. The secret is read from `REVALIDATE_WEBHOOK_SECRET` in the
+  environment and never enters Drupal config or the database.
+- **Timestamp is the request start time.** Core's `[date:custom:U]` (no date passed) is the
+  request time, not the exact send time (`[current-date]` needs the contrib Token module).
+  For a browser save or `drush scr` that is milliseconds to seconds — far inside the
+  300-second replay window. A very long batch request could, in theory, exceed it.
+- **Outbox concurrency: a concurrent save can lose its webhook.** The pending list is a single
+  key-value entry per op (`pending_insert` / `pending_update`), and the delivering request
+  clears the whole entry. The window is wider than "two saves at the same instant":
+  1. Request B saves an article; inside its transaction it writes its entity into the
+     pending entry and holds that row's lock until it commits.
+  2. Request A (an earlier save) reaches `kernel.terminate`, reads the entry — it sees only
+     committed data, i.e. its own item — sends it, then deletes the entry. The delete waits
+     for B's lock.
+  3. B commits; A's delete then proceeds and removes B's now-committed item.
+  4. B's own `kernel.terminate` finds nothing. **B's webhook is never sent**, and nothing logs
+     it (the save itself succeeded).
+
+  So any save whose transaction overlaps another request's terminate phase is at risk. For a
+  single-editor demo the overlap is practically nil, and `scripts/reconcile.php` recovers
+  exactly this case. Fixing it properly needs per-item storage that can be enumerated and
+  removed item-by-item (a real queue/outbox table), which ECA's key-value actions cannot
+  express — so a production system would want a queue (custom code or a queue module).
+- **Undelivered items are sent by the next request, from anyone.** If a request dies after
+  its save commits but before `kernel.terminate` (fatal error, killed process, `exit()`), its
+  item stays in the outbox and is sent at the end of the next Drupal request of any kind.
+  This is a recovery benefit, but delivery can be delayed and comes from another request.
+- **Every request does two small key-value reads at terminate** (to check for pending items).
+- **The model is less greppable than PHP.** Logic lives in a YAML model (~450 lines with
+  comments) or a modeller UI, which is a different skill set from reading a hook.
+- **ECA gotchas found during the migration** (all handled in the model, worth knowing):
+  "Entity: get field value" checks view access, so it silently stopped for *unpublished*
+  content under anonymous `drush scr` — the model uses the access-free "Entity field value"
+  condition instead; ECA evaluates all sibling successor conditions **before** executing any
+  of them; `{…}` in log messages is treated as a PSR-3 placeholder; the `string unique`
+  random mode can produce `\` and `"` (invalid JSON), so `event_id` uses `machine_name unique`;
+  a token whose value is `0` (e.g. HTTP status when there was no response) is left as the
+  literal token text in conditions and log messages; and the `numeric` comparison type
+  returns FALSE for non-numeric input *before* `negate` is applied, so a negated numeric
+  condition is not the opposite of the plain one — the delivery-outcome conditions therefore
+  use `value`/`count` comparisons only.
+- **`event_id` format changed** from a UUID to a 32-character random machine name. Next.js
+  only requires a non-empty string, and it still correlates both sides' logs.
+
+### Logging format changes
+
+Same channel (`drush watchdog:show --type=cache_lab`), same human-readable prefixes, but:
+
+| | Before (`cache_lab` module) | Now (ECA model) |
+|---|---|---|
+| Structured suffix | One JSON object | `key=value` pairs — Drupal's logger treats `{…}` in a message as PSR-3 placeholders, so JSON cannot be written from an ECA log action |
+| Fields | `event_id nid langcode op status vid changed tags outcome http_status error` | `event_id nid langcode op status vid outcome http_status` (+ `client_error` on failures), and `sender=eca` |
+| Dropped fields | — | `changed`, `tags` (derivable: `article:<nid>:<langcode>`, `articles-list:<langcode>`) and the free-text `error`; the transport exception class is logged in the `eca` channel instead |
+| `event_id` | UUID | 32-character random machine name |
+| Delivered | Info — `Revalidation webhook delivered for node …: HTTP 200.` | Info — `Revalidation webhook delivered by ECA for node …: HTTP 200.` `outcome=delivered` |
+| Next.js answered 4xx/5xx | Error — `… FAILED …` | Error — `… FAILED …: Next.js responded HTTP 401 (…)` `outcome=failed http_status=401` |
+| No response (refused/DNS/timeout) | Error — `… FAILED …: cURL error 7 …` | Error — `… FAILED …: no HTTP response (…)` `outcome=failed http_status=none client_error=1` |
+| Lost-webhook simulation | Warning — `… SIMULATED DROP …` | Warning — same message, `outcome=simulated_drop` |
+| Secret not configured | Warning — `Skipped …` | Warning — same message, `outcome=skipped_not_configured` |
+
+Success means HTTP 2xx, the same definition `scripts/reconcile.php` uses for its
+`delivered`/`FAILED` console output.
+
+### Verified on this branch
+
+**On the final tree — `cache_lab` uninstalled and deleted, ECA the only sender, real
+unmodified Next.js (`next start`):**
+
+| Check | Result |
+|---|---|
+| `measure-consistency.mjs edit` | CONFIRMED, 393ms |
+| `measure-consistency.mjs unpublish` | CONFIRMED: detail 404 in 429ms, listing in 87ms |
+| `measure-consistency.mjs recover` | CONFIRMED, 337ms after reconcile (`genuinelyStale: true` before; `SIMULATED DROP` logged) |
+| Browser form save (PHP-FPM, logged-in admin) | 303 in 66ms; webhook signed and processed by Next.js |
+| Failure logging: Next.js stopped / wrong secret / normal | Error `no HTTP response` / Error `HTTP 401` / Info `delivered … HTTP 200` — one line each |
+| Next.js log during the scenario runs | 6 processed, 0 rejected; an unsigned POST still gets `401` |
+
+**During development — `cache_lab` still enabled, ECA sending to a local test receiver that
+verified the HMAC and queried Drupal's JSON:API on arrival (not Next.js):**
+
+| Check | Result |
+|---|---|
+| Naive in-transaction model (later replaced) | webhook arrived **before** commit (payload `vid 126`, Drupal served `vid 125`) |
+| Outbox + `kernel:terminate` model: en edit, es edit, publish | arrived after commit (payload `vid` == served `vid`) |
+| Unpublish (en and es) | `status: false`; node already hidden from anonymous JSON:API on arrival |
+| Insert | `op: "insert"`, after commit |
+| Browser form save (before HMAC was added) | redirect at +0ms, webhook +20ms, after commit |
+| Drop simulation: `<nid>`, `all`, cleared | dropped / dropped / delivered |
+| `reconcile.php`: one node, all nodes, while dropped | delivered ×2 / delivered ×4 / FAILED, exit 1 — no revisions created |
+| HMAC: ECA vs. the original module on the same save | both `VALID`, identical timestamp |
+
 ## Verified versions
 
 | Component | Version |
@@ -578,6 +761,11 @@ call is skipped.
 `drush cache-lab:reconcile [nid]` (`src/Drush/Commands/CacheLabCommands.php`). With a node
 ID, reconciles just that article, every translation. Without one, reconciles every article.
 
+> **On `feature/eca-webhook-migration`:** `drush scr scripts/reconcile.php -- [nid]`, with the
+> same arguments, per-translation output and non-zero exit on failure. It dispatches the ECA
+> custom event `cache_lab_send_reconcile`, which runs the same payload/drop-check/sign/send
+> chain as a live save — the same "reuse, don't duplicate" principle described below.
+
 **Source of truth — chosen deliberately, not assumed.** Drupal keeps no delivery ledger:
 `dblog` entries are for a human to read, not a queryable record of "what still needs
 invalidating," and nothing else in this project tracks per-event delivery state. Rather than
@@ -631,7 +819,7 @@ curl -s http://localhost:3100/articles/1/en | grep -oE '>Version [0-9]<'   # sti
 
 # 5. Disable the simulation and reconcile
 ddev drush state:delete cache_lab.simulate_drop_nid
-ddev drush cache-lab:reconcile 1
+ddev drush scr scripts/reconcile.php -- 1   # on master: ddev drush cache-lab:reconcile 1
 
 # 6. Reload — both pages now match Drupal
 curl -s http://localhost:3100/articles/1/en | grep -oE '>Version [0-9]<'
@@ -687,7 +875,7 @@ curl -s http://localhost:3100/articles | grep -A1 'nid 1'
 
 - **Reconciliation is manual, on purpose.** Nothing watches for a dropped webhook and
   auto-reconciles; an operator (or a presenter) decides when to run
-  `cache-lab:reconcile`. Automating that detection would need either a delivery ledger (the
+  `scripts/reconcile.php` (`cache-lab:reconcile` on `master`). Automating that detection would need either a delivery ledger (the
   source-of-truth problem this phase deliberately avoided solving by not needing one) or a
   scheduled blanket reconciliation — both reasonable next steps, neither built here per the
   brief's "avoid unnecessary queues/databases" guidance.
@@ -862,7 +1050,7 @@ Phase 2, not something Phase 5 needed to change.
 ### How reconciliation recovers from a lost unpublish webhook
 
 Identical to Phase 4 — nothing unpublish-specific was added, because nothing needed to be:
-`drush cache-lab:reconcile <nid>` re-reads the node's **current** state (including its real
+`drush scr scripts/reconcile.php -- <nid>` (`drush cache-lab:reconcile <nid>` on `master`) re-reads the node's **current** state (including its real
 `status`) and re-sends it as an authenticated event with `op: 'reconcile'`, through the exact
 same `/api/revalidate` path. If the current state is "unpublished," reconciliation causes the
 same tag invalidation an unpublish webhook would have, and the next request correctly 404s.
@@ -879,7 +1067,7 @@ same tag invalidation an unpublish webhook would have, and the next request corr
   want a short time-based `cacheLife` ceiling as a backstop in addition to tag invalidation —
   not implemented here, to stay within this phase's scope.
 - **No automatic detection of a missed unpublish.** Exactly like Phase 4: recovery is a
-  manual `cache-lab:reconcile` call. Nothing here changes that.
+  manual `scripts/reconcile.php` run (`cache-lab:reconcile` on `master`). Nothing here changes that.
 - **The transitional-response nuance documented in Phase 4** applies to unpublish the same as
   any other invalidation — the fix is the same (check the settled state, not only the first
   response immediately after invalidation).
@@ -897,6 +1085,11 @@ script that runs the existing publish/unpublish/recovery experiments and reports
 measured elapsed times from actual HTTP responses — never from log timestamps alone.
 
 ### The observability fields
+
+> **On `feature/eca-webhook-migration`** the Drupal-side suffix is `key=value` pairs with a
+> smaller field set (no `changed`, `tags` or `error`); the Next.js side is unchanged. See
+> [Logging format changes](#logging-format-changes). This section and the example output
+> below describe the original `cache_lab` module.
 
 Every webhook-related log line, on both sides, now carries the same field set. Drupal's
 existing human-readable messages are unchanged (so watchdog stays pleasant to skim); each
@@ -950,7 +1143,7 @@ Revalidation webhook delivered for node 2 (en, update): HTTP 200.
 ```
 
 Same `event_id`, both sides — a human (or a script) can line these up without guessing from
-timestamps or node IDs alone. `cache-lab:reconcile`'s own console output also prints each
+timestamps or node IDs alone. The reconcile command's own console output (`scripts/reconcile.php`; `cache-lab:reconcile` on `master`) also prints each
 attempt's `event_id`, so an operator running it interactively has the same thread to follow.
 
 An `event_id` is only ever logged once a request's HMAC signature has verified — a rejected
@@ -1001,7 +1194,7 @@ node --env-file=.env scripts/measure-consistency.mjs recover [nid=2]     # lost 
 Each scenario: reads the article's current state directly from Drupal (the real baseline,
 never assumed), settles any pending invalidation, triggers the relevant change via the
 project's existing `ddev drush` scripts (`set-version.php`, `set-status.php`,
-`state:set`/`state:delete`, `cache-lab:reconcile` — nothing new is reimplemented), polls the
+`state:set`/`state:delete`, `scripts/reconcile.php` — `cache-lab:reconcile` on `master` — nothing new is reimplemented), polls the
 real frontend and inspects the actual response body on every poll, and restores the article
 to its original content before exiting. The `recover` scenario additionally guarantees
 `cache_lab.simulate_drop_nid` is cleared in a `finally` block, even if something above it

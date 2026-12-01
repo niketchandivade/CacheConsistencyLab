@@ -88,8 +88,8 @@ function toSummary(attrs: ArticleAttributes): ArticleSummary {
 export async function getArticleList(
   langcode: string,
 ): Promise<ArticleSummary[]> {
-  "use cache";
-  cacheTag(`articles-list:${langcode}`);
+  "use cache"; // to cache the data
+  cacheTag(`articles-list:${langcode}`); // to identify cached data for individual lang specific articles
   // Explicit, not implicit: the `default` profile revalidates every 15
   // minutes on a timer, which would quietly "fix" a stale demo mid-talk.
   // `max` (30 day revalidate / 1 year expire) means this only ever changes

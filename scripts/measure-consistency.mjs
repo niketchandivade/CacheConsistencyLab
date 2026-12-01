@@ -334,7 +334,9 @@ async function runRecover(nid) {
     drush(["state:delete", "cache_lab.simulate_drop_nid"]);
     simulationEnabled = false;
     const reconcileStartIso = new Date().toISOString();
-    const reconcileOutput = drush(["cache-lab:reconcile", String(nid)]);
+    // ECA replacement for the old `drush cache-lab:reconcile <nid>` command —
+    // same per-translation output and non-zero exit on failure.
+    const reconcileOutput = drush(["scr", "scripts/reconcile.php", "--", String(nid)]);
     console.log(reconcileOutput);
     console.log(`Reconciliation command issued at (host clock, UTC): ${reconcileStartIso}`);
 

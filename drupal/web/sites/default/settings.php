@@ -875,6 +875,21 @@ $settings['migrate_node_migrate_type_classic'] = FALSE;
 # $settings['migrate_file_public_path'] = '';
 # $settings['migrate_file_private_path'] = '';
 
+/**
+ * Cache Consistency Lab: Next.js revalidation webhook URL for the ECA model.
+ *
+ * The ECA model `cache_lab_revalidate` (drupal/config/eca) stores a local
+ * DDEV default URL. Overriding it here from the environment keeps the URL
+ * per-environment (exactly as the old custom module read it via getenv())
+ * without exporting environment-specific values into model config. The HMAC
+ * secret is NOT handled here: the signing action reads
+ * REVALIDATE_WEBHOOK_SECRET from the environment directly, so it never
+ * enters Drupal configuration at all.
+ */
+if ($cache_lab_webhook_url = getenv('REVALIDATE_WEBHOOK_URL')) {
+  $config['eca.eca.cache_lab_revalidate']['actions']['send_webhook']['configuration']['url'] = $cache_lab_webhook_url;
+}
+
 // Automatically generated include for settings managed by ddev.
 if (getenv('IS_DDEV_PROJECT') == 'true' && file_exists(__DIR__ . '/settings.ddev.php')) {
   include __DIR__ . '/settings.ddev.php';

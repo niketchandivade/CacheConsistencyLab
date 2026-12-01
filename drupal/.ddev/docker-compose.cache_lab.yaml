@@ -1,6 +1,8 @@
 # Hand-authored DDEV override (not #ddev-generated — do not let `ddev` tooling
 # regenerate or remove this file). Injects the webhook configuration used by
-# the `cache_lab` custom module into the web container's process environment.
+# the ECA model `cache_lab_revalidate` (URL, via a settings.php config
+# override) and the `cache_lab_eca` HMAC signing action (secret, read
+# directly) into the web container's process environment.
 # Actual values live in the git-ignored .ddev/.env file, never here — see the
 # README's "Environment and container networking" section for setup.
 services:

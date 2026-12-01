@@ -1,0 +1,13 @@
+action.configuration.cache_lab_eca_hmac_sign:
+  type: mapping
+  label: 'Configuration for the "HMAC-SHA256: sign" action'
+  mapping:
+    message:
+      type: text
+      label: 'Message to sign'
+    secret_env:
+      type: string
+      label: 'Environment variable holding the secret'
+    token_name:
+      type: eca.token_name
+      label: 'Name of token'

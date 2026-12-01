@@ -1,0 +1,7 @@
+name: 'Cache Lab ECA: HMAC signing'
+type: module
+description: 'Adds one ECA action, "HMAC-SHA256: sign", which ECA does not provide. All webhook orchestration lives in the ECA model cache_lab_revalidate (drupal/config/eca).'
+package: Custom
+core_version_requirement: ^11
+dependencies:
+  - eca:eca

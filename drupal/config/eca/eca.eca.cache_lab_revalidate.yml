@@ -1,0 +1,522 @@
+langcode: en
+status: true
+dependencies:
+  module:
+    - eca_base
+    - eca_content
+    - eca_log
+    - eca_misc
+    - cache_lab_eca
+    - modeler_api
+    - node
+third_party_settings:
+  modeler_api:
+    label: 'Cache Lab: revalidate Next.js after article changes'
+id: cache_lab_revalidate
+weight: 0
+events:
+  # 1. Inside the save transaction: only REMEMBER the saved translation.
+  article_insert:
+    plugin: 'content_entity:insert'
+    label: 'Article inserted'
+    configuration:
+      type: 'node article'
+    successors:
+      - id: outbox_read_insert
+        condition: ''
+  article_update:
+    plugin: 'content_entity:update'
+    label: 'Article updated'
+    configuration:
+      type: 'node article'
+    successors:
+      - id: outbox_read_update
+        condition: ''
+  # 2. After the response (and therefore after the commit): send.
+  request_terminated:
+    plugin: 'kernel:terminate'
+    label: 'Response was sent (after commit)'
+    configuration: {  }
+    successors:
+      - id: outbox_take_insert
+        condition: ''
+      - id: outbox_take_update
+        condition: ''
+  # 3. One custom event per queued translation.
+  send_insert:
+    plugin: 'content_entity:custom'
+    label: 'Send queued insert'
+    configuration:
+      event_id: cache_lab_send_insert
+    successors:
+      - id: set_op_insert
+        condition: ''
+  send_update:
+    plugin: 'content_entity:custom'
+    label: 'Send queued update'
+    configuration:
+      event_id: cache_lab_send_update
+    successors:
+      - id: set_op_update
+        condition: ''
+  # Recovery: dispatched by drupal/scripts/reconcile.php (replaces the old
+  # `drush cache-lab:reconcile` command) once per article translation.
+  send_reconcile:
+    plugin: 'content_entity:custom'
+    label: 'Send reconcile (current state)'
+    configuration:
+      event_id: cache_lab_send_reconcile
+    successors:
+      - id: set_op_reconcile
+        condition: ''
+conditions:
+  has_pending_insert:
+    plugin: eca_token_exists
+    configuration:
+      negate: false
+      token_name: cache_lab_pending_insert
+  has_pending_update:
+    plugin: eca_token_exists
+    configuration:
+      negate: false
+      token_name: cache_lab_pending_update
+  # Read with access checks OFF (EntityFieldValue condition), so an
+  # unpublished translation is still read correctly when the save runs as
+  # anonymous (drush scr) — the "Entity: get field value" action checks view
+  # access and would silently stop the chain for unpublished content.
+  status_is_published:
+    plugin: eca_entity_field_value
+    configuration:
+      negate: false
+      field_name: status
+      expected_value: '1'
+      operator: equal
+      type: value
+      case: false
+      entity: entity
+  has_signature:
+    plugin: eca_token_exists
+    configuration:
+      negate: false
+      token_name: cache_lab_signature
+  has_no_signature:
+    plugin: eca_token_exists
+    configuration:
+      negate: true
+      token_name: cache_lab_signature
+  # Delivery outcome. Two ECA behaviours shape these conditions:
+  # - conditions resolve tokens without clearing, so a response value of 0
+  #   (status when there was no response) stays as the literal token text;
+  # - the "numeric" comparison type returns FALSE for non-numeric input
+  #   BEFORE "negate" is applied, so a negated numeric condition is not the
+  #   opposite of the plain one.
+  # Hence only "value"/"count" comparisons (where negate works), written so
+  # that a literal token and an empty string both fall on the same side.
+  delivery_ok:
+    plugin: eca_scalar
+    configuration:
+      negate: false
+      left: '[cache_lab_response:status]'
+      right: '2'
+      operator: beginswith
+      type: value
+      case: false
+  delivery_failed:
+    plugin: eca_scalar
+    configuration:
+      negate: true
+      left: '[cache_lab_response:status]'
+      right: '2'
+      operator: beginswith
+      type: value
+      case: false
+  # An HTTP status code is always exactly 3 characters ("401", "500"); the
+  # unresolved token text or an empty string never is.
+  has_http_status:
+    plugin: eca_scalar
+    configuration:
+      negate: false
+      left: '[cache_lab_response:status]'
+      right: NNN
+      operator: equal
+      type: count
+      case: false
+  no_http_status:
+    plugin: eca_scalar
+    configuration:
+      negate: true
+      left: '[cache_lab_response:status]'
+      right: NNN
+      operator: equal
+      type: count
+      case: false
+  drop_is_all:
+    plugin: eca_scalar
+    configuration:
+      negate: false
+      left: '[cache_lab_drop]'
+      right: all
+      operator: equal
+      type: value
+      case: false
+  drop_is_not_all:
+    plugin: eca_scalar
+    configuration:
+      negate: true
+      left: '[cache_lab_drop]'
+      right: all
+      operator: equal
+      type: value
+      case: false
+  drop_matches:
+    plugin: eca_scalar
+    configuration:
+      negate: false
+      left: '[cache_lab_drop]'
+      right: '[entity:nid]'
+      operator: equal
+      type: value
+      case: false
+  drop_not_matches:
+    plugin: eca_scalar
+    configuration:
+      negate: true
+      left: '[cache_lab_drop]'
+      right: '[entity:nid]'
+      operator: equal
+      type: value
+      case: false
+gateways: {  }
+actions:
+  # --- Remember (runs INSIDE the save transaction) -------------------------
+  # Transactional outbox: the pending list lives in Drupal's key-value store
+  # (collection "cache_lab"), so it is written in the same DB transaction as
+  # the node itself — committed together, or rolled back together.
+  outbox_read_insert:
+    plugin: eca_keyvaluestore_read
+    label: 'Outbox: read pending inserts'
+    configuration:
+      collection: cache_lab
+      key: pending_insert
+      token_name: cache_lab_pending_insert
+    successors:
+      - id: queue_insert
+        condition: ''
+  queue_insert:
+    plugin: eca_list_add
+    label: 'Outbox: add inserted translation'
+    configuration:
+      value: '[entity]'
+      method: append
+      index: ''
+      list_token: cache_lab_pending_insert
+    successors:
+      - id: outbox_write_insert
+        condition: ''
+  outbox_write_insert:
+    plugin: eca_keyvaluestore_write
+    label: 'Outbox: save pending inserts'
+    configuration:
+      collection: cache_lab
+      key: pending_insert
+      value: '[cache_lab_pending_insert]'
+      use_yaml: false
+      ifnotexists: false
+    successors: {  }
+  outbox_read_update:
+    plugin: eca_keyvaluestore_read
+    label: 'Outbox: read pending updates'
+    configuration:
+      collection: cache_lab
+      key: pending_update
+      token_name: cache_lab_pending_update
+    successors:
+      - id: queue_update
+        condition: ''
+  queue_update:
+    plugin: eca_list_add
+    label: 'Outbox: add updated translation'
+    configuration:
+      value: '[entity]'
+      method: append
+      index: ''
+      list_token: cache_lab_pending_update
+    successors:
+      - id: outbox_write_update
+        condition: ''
+  outbox_write_update:
+    plugin: eca_keyvaluestore_write
+    label: 'Outbox: save pending updates'
+    configuration:
+      collection: cache_lab
+      key: pending_update
+      value: '[cache_lab_pending_update]'
+      use_yaml: false
+      ifnotexists: false
+    successors: {  }
+  # --- Deliver (runs on kernel.terminate, i.e. AFTER the commit) -------------
+  outbox_take_insert:
+    plugin: eca_keyvaluestore_read
+    label: 'Outbox: take pending inserts'
+    configuration:
+      collection: cache_lab
+      key: pending_insert
+      token_name: cache_lab_pending_insert
+    successors:
+      - id: outbox_clear_insert
+        condition: has_pending_insert
+  outbox_clear_insert:
+    plugin: eca_keyvaluestore_delete
+    label: 'Outbox: clear pending inserts'
+    configuration:
+      collection: cache_lab
+      key: pending_insert
+    successors:
+      - id: flush_insert
+        condition: ''
+  flush_insert:
+    plugin: eca_trigger_content_entity_custom_event
+    label: 'Send each pending insert'
+    configuration:
+      event_id: cache_lab_send_insert
+      tokens: ''
+      object: cache_lab_pending_insert
+    successors: {  }
+  outbox_take_update:
+    plugin: eca_keyvaluestore_read
+    label: 'Outbox: take pending updates'
+    configuration:
+      collection: cache_lab
+      key: pending_update
+      token_name: cache_lab_pending_update
+    successors:
+      - id: outbox_clear_update
+        condition: has_pending_update
+  outbox_clear_update:
+    plugin: eca_keyvaluestore_delete
+    label: 'Outbox: clear pending updates'
+    configuration:
+      collection: cache_lab
+      key: pending_update
+    successors:
+      - id: flush_update
+        condition: ''
+  flush_update:
+    plugin: eca_trigger_content_entity_custom_event
+    label: 'Send each pending update'
+    configuration:
+      event_id: cache_lab_send_update
+      tokens: ''
+      object: cache_lab_pending_update
+    successors: {  }
+  # --- Build + send one webhook per translation -------------------------------
+  set_op_insert:
+    plugin: eca_token_set_value
+    label: 'op = insert'
+    configuration:
+      token_name: cache_lab_op
+      token_value: insert
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: read_status
+        condition: ''
+  set_op_update:
+    plugin: eca_token_set_value
+    label: 'op = update'
+    configuration:
+      token_name: cache_lab_op
+      token_value: update
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: read_status
+        condition: ''
+  set_op_reconcile:
+    plugin: eca_token_set_value
+    label: 'op = reconcile'
+    configuration:
+      token_name: cache_lab_op
+      token_value: reconcile
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: read_status
+        condition: ''
+  read_status:
+    plugin: eca_token_set_value
+    label: 'status = false (default)'
+    configuration:
+      token_name: cache_lab_status_json
+      token_value: 'false'
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: status_true
+        condition: status_is_published
+      - id: new_event_id
+        condition: ''
+  status_true:
+    plugin: eca_token_set_value
+    label: 'status = true'
+    configuration:
+      token_name: cache_lab_status_json
+      token_value: 'true'
+      use_yaml: false
+      validate_yaml: false
+    successors: {  }
+  new_event_id:
+    plugin: eca_token_set_random_value
+    label: 'Generate event_id'
+    configuration:
+      token_name: cache_lab_event_id
+      mode: 'machine_name unique'
+      length: '32'
+    successors:
+      - id: read_drop_flag
+        condition: ''
+  read_drop_flag:
+    plugin: eca_keyvaluestore_read
+    label: 'Read cache_lab.simulate_drop_nid (core State)'
+    configuration:
+      collection: state
+      key: cache_lab.simulate_drop_nid
+      token_name: cache_lab_drop
+    # NOTE: ECA evaluates ALL successor conditions before executing any of
+    # them, so "all" vs. "<nid>" is an explicit two-level branch rather than
+    # a token rewrite followed by a comparison.
+    successors:
+      - id: log_simulated_drop
+        condition: drop_is_all
+      - id: check_drop_nid
+        condition: drop_is_not_all
+  check_drop_nid:
+    plugin: eca_void_and_condition
+    label: 'Drop flag is not "all": compare with this nid'
+    configuration: {  }
+    successors:
+      - id: log_simulated_drop
+        condition: drop_matches
+      - id: build_body
+        condition: drop_not_matches
+  log_simulated_drop:
+    plugin: eca_write_log_message
+    label: 'Log SIMULATED DROP'
+    configuration:
+      channel: cache_lab
+      severity: 4
+      message: 'Revalidation webhook SIMULATED DROP for node [entity:nid] ([entity:langcode], [cache_lab_op]). No request was sent — cache_lab.simulate_drop_nid is active. event_id=[cache_lab_event_id] nid=[entity:nid] langcode=[entity:langcode] op=[cache_lab_op] vid=[entity:vid] outcome=simulated_drop sender=eca'
+    successors: {  }
+  # --- Sign + send ------------------------------------------------------------
+  # The body is built ONCE into a token, then that exact string is both signed
+  # and sent (raw body format = no re-encoding), so the HMAC covers the same
+  # bytes Next.js receives.
+  build_body:
+    plugin: eca_token_set_value
+    label: 'Build JSON payload'
+    configuration:
+      token_name: cache_lab_body
+      token_value: '{"event_id":"[cache_lab_event_id]","entity_type":"node","bundle":"article","nid":[entity:nid],"vid":[entity:vid],"langcode":"[entity:langcode]","status":[cache_lab_status_json],"changed":"[entity:changed:custom:c]","op":"[cache_lab_op]"}'
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: set_timestamp
+        condition: ''
+  set_timestamp:
+    plugin: eca_token_set_value
+    label: 'Timestamp (unix seconds, for replay protection)'
+    # Core [date] token (no date passed = the request's start time). NOT
+    # [current-date], which only exists with the contrib Token module and
+    # silently resolves to an empty string without it.
+    configuration:
+      token_name: cache_lab_timestamp
+      token_value: '[date:custom:U]'
+      use_yaml: false
+      validate_yaml: false
+    successors:
+      - id: sign_payload
+        condition: ''
+  sign_payload:
+    plugin: cache_lab_eca_hmac_sign
+    label: 'HMAC-SHA256 sign timestamp.body'
+    configuration:
+      message: '[cache_lab_timestamp].[cache_lab_body]'
+      secret_env: REVALIDATE_WEBHOOK_SECRET
+      token_name: cache_lab_signature
+    successors:
+      - id: send_webhook
+        condition: has_signature
+      - id: log_not_configured
+        condition: has_no_signature
+  log_not_configured:
+    plugin: eca_write_log_message
+    label: 'Log skipped (secret not configured)'
+    configuration:
+      channel: cache_lab
+      severity: 4
+      message: 'Skipped revalidation webhook for node [entity:nid]: REVALIDATE_WEBHOOK_SECRET is not configured in this environment. event_id=[cache_lab_event_id] nid=[entity:nid] langcode=[entity:langcode] op=[cache_lab_op] outcome=skipped_not_configured sender=eca'
+    successors: {  }
+  send_webhook:
+    plugin: eca_http_request
+    label: 'POST to Next.js /api/revalidate'
+    configuration:
+      method: post
+      # Default for local DDEV; overridden from the REVALIDATE_WEBHOOK_URL
+      # environment variable in web/sites/default/settings.php.
+      url: 'http://host.docker.internal:3100/api/revalidate'
+      query: ''
+      headers: "Content-Type: application/json\nX-Cache-Lab-Timestamp: '[cache_lab_timestamp]'\nX-Cache-Lab-Signature: '[cache_lab_signature]'\n"
+      body: '[cache_lab_body]'
+      use_yaml: false
+      validate_yaml: false
+      body_format: raw
+      auth_type: none
+      auth_username: ''
+      auth_password: ''
+      timeout: 3
+      retries: 0
+      max_response_size: 1048576
+      token_name: cache_lab_response
+    # Response token (set by eca_http_request): status = HTTP code, or 0 when
+    # no response was received; client_error = 0 for a response < 400,
+    # 1 for a 4xx/5xx response or a transport failure, 2 when the request
+    # was not sent (invalid configuration). Success = HTTP 2xx, the same
+    # definition scripts/reconcile.php uses. See the delivery_* conditions.
+    successors:
+      - id: log_delivered
+        condition: delivery_ok
+      - id: classify_failure
+        condition: delivery_failed
+  log_delivered:
+    plugin: eca_write_log_message
+    label: 'Log delivered (Info)'
+    configuration:
+      channel: cache_lab
+      severity: 6
+      message: 'Revalidation webhook delivered by ECA for node [entity:nid] ([entity:langcode], [cache_lab_op]): HTTP [cache_lab_response:status]. event_id=[cache_lab_event_id] nid=[entity:nid] langcode=[entity:langcode] op=[cache_lab_op] status=[cache_lab_status_json] vid=[entity:vid] outcome=delivered http_status=[cache_lab_response:status] sender=eca'
+    successors: {  }
+  classify_failure:
+    plugin: eca_void_and_condition
+    label: 'Failed: HTTP error response or no response?'
+    configuration: {  }
+    successors:
+      - id: log_failed_http
+        condition: has_http_status
+      - id: log_failed_no_response
+        condition: no_http_status
+  log_failed_http:
+    plugin: eca_write_log_message
+    label: 'Log FAILED: HTTP error (Error)'
+    configuration:
+      channel: cache_lab
+      severity: 3
+      message: 'Revalidation webhook FAILED for node [entity:nid] ([entity:langcode], [cache_lab_op]): Next.js responded HTTP [cache_lab_response:status] (401 = signature/timestamp rejected, 400 = payload rejected, 5xx = revalidation error on the Next.js side; see the Next.js server log for the same event_id). event_id=[cache_lab_event_id] nid=[entity:nid] langcode=[entity:langcode] op=[cache_lab_op] status=[cache_lab_status_json] vid=[entity:vid] outcome=failed http_status=[cache_lab_response:status] client_error=[cache_lab_response:client_error] sender=eca'
+    successors: {  }
+  log_failed_no_response:
+    plugin: eca_write_log_message
+    label: 'Log FAILED: no response (Error)'
+    configuration:
+      channel: cache_lab
+      severity: 3
+      message: 'Revalidation webhook FAILED for node [entity:nid] ([entity:langcode], [cache_lab_op]): no HTTP response (connection refused, DNS failure or the 3s timeout; client_error=2 means the request was not sent). The exception class is logged in the eca channel. event_id=[cache_lab_event_id] nid=[entity:nid] langcode=[entity:langcode] op=[cache_lab_op] status=[cache_lab_status_json] vid=[entity:vid] outcome=failed http_status=none client_error=[cache_lab_response:client_error] sender=eca'
+    successors: {  }
